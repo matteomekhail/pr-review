@@ -23,7 +23,7 @@ const option = (name: string, fallback: string): string => args.find((arg) => ar
 const ORG = option('org', 'RelevanceAI');
 const OUT = option('out', '.');
 const CACHE_DIR = join(homedir(), 'Library', 'Caches', 'pr-review-leaderboard');
-const CACHE = join(CACHE_DIR, `${ORG}.v2.json`);
+const CACHE = join(CACHE_DIR, `${ORG}.v3.json`);
 const RATINGS = join(CACHE_DIR, `${ORG}.complexity.json`);
 const LOCK = join(CACHE_DIR, `${ORG}.rating.lock`);
 
@@ -46,7 +46,7 @@ const MAX_FILES = 60;
 /** Bumped when the question changes, so every PR is rated again on the new scale. */
 const RATING_VERSION = 3;
 
-const FIELDS = `... on PullRequest { id number title url headRefOid mergedAt closedAt repository { nameWithOwner } author { login __typename } reviews(last: 100) { nodes { submittedAt author { login __typename } } } }`;
+const FIELDS = `... on PullRequest { id number title url headRefOid mergedAt closedAt baseRefName repository { nameWithOwner defaultBranchRef { name } } author { login __typename } reviews(last: 100) { nodes { submittedAt author { login __typename } } } }`;
 
 interface Actor {
   login: string;
@@ -60,7 +60,8 @@ interface Pull {
   headRefOid: string;
   mergedAt: string | null;
   closedAt: string | null;
-  repository: { nameWithOwner: string };
+  baseRefName: string;
+  repository: { nameWithOwner: string; defaultBranchRef: { name: string } | null };
   author: Actor | null;
   reviews: { nodes: { submittedAt: string | null; author: Actor | null }[] };
 }
@@ -135,6 +136,14 @@ async function fetchPulls(since: number, now: number): Promise<Pull[]> {
 const isBot = (actor: Actor | null): boolean => actor == null || actor.__typename === 'Bot' || actor.login.endsWith('[bot]');
 const at = (iso: string | null): number => (iso == null ? Number.NaN : Date.parse(iso));
 
+/**
+ * When the PR landed on its repo's default branch. A merge into a feature branch returns null: that work counts once,
+ * when the feature branch's own PR merges, so a stack of small PRs into a feature branch doesn't inflate the board.
+ */
+function landedAt(pull: Pull): string | null {
+  return pull.baseRefName === pull.repository.defaultBranchRef?.name ? pull.mergedAt : null;
+}
+
 /** People's reviews on a PR at or after `since`: not bots, not the author. */
 function reviewersSince(pull: Pull, since: number): Set<string> {
   const author = pull.author?.login.toLowerCase();
@@ -160,7 +169,7 @@ const started = performance.now();
 const fetched = await fetchPulls(isDelta ? cache!.fetchedAt - INDEX_LAG_MS : monthAgo, now);
 const merged = new Map((isDelta ? cache!.pulls : []).map((pull) => [pull.id, pull]));
 fetched.forEach((pull) => merged.set(pull.id, pull));
-const pulls = [...merged.values()].filter((pull) => at(pull.mergedAt) >= monthAgo || reviewersSince(pull, monthAgo).size > 0);
+const pulls = [...merged.values()].filter((pull) => at(landedAt(pull)) >= monthAgo || reviewersSince(pull, monthAgo).size > 0);
 mkdirSync(join(CACHE, '..'), { recursive: true });
 writeFileSync(CACHE, JSON.stringify({ fetchedAt: now, pulls }));
 
@@ -311,7 +320,7 @@ function ranks(values: Map<string, number>): Map<string, number> {
 
 const roster = new Set<string>();
 pulls.forEach((pull) => {
-  if (!isBot(pull.author) && at(pull.mergedAt) >= monthAgo) roster.add(pull.author!.login);
+  if (!isBot(pull.author) && at(landedAt(pull)) >= monthAgo) roster.add(pull.author!.login);
   reviewersSince(pull, monthAgo).forEach((login) => roster.add(login));
 });
 
@@ -328,7 +337,7 @@ for (const { period, label, since } of PERIODS) {
   let rated = 0;
   let unrated = 0;
   for (const pull of pulls) {
-    const isMerged = !isBot(pull.author) && at(pull.mergedAt) >= since;
+    const isMerged = !isBot(pull.author) && at(landedAt(pull)) >= since;
     const reviewers = reviewersSince(pull, since);
     if (isMerged || reviewers.size > 0) {
       if (ratingOf(pull) == null) unrated += 1;
@@ -350,7 +359,7 @@ for (const { period, label, since } of PERIODS) {
   const combined = new Map([...roster].map((login) => [login, (mergedBy.get(login) ?? 0) + (reviewedBy.get(login) ?? 0)]));
   const points = new Map([...roster].map((login) => [login, (mergedPoints.get(login) ?? 0) + (reviewedPoints.get(login) ?? 0)]));
   const [mergedRank, reviewedRank, combinedRank, pointsRank] = [ranks(mergedBy), ranks(reviewedBy), ranks(combined), ranks(points)];
-  const mergedRated = pulls.filter((pull) => !isBot(pull.author) && at(pull.mergedAt) >= since && ratingOf(pull) != null).length;
+  const mergedRated = pulls.filter((pull) => !isBot(pull.author) && at(landedAt(pull)) >= since && ratingOf(pull) != null).length;
   [...roster]
     .sort((left, right) => (points.get(right) ?? 0) - (points.get(left) ?? 0) || left.localeCompare(right))
     .forEach((login) => people.push({ period, login, merged: mergedBy.get(login) ?? 0, reviewed: reviewedBy.get(login) ?? 0, combined: combined.get(login) ?? 0, merged_points: mergedPoints.get(login) ?? 0, reviewed_points: reviewedPoints.get(login) ?? 0, points: points.get(login) ?? 0, merged_rank: mergedRank.get(login)!, reviewed_rank: reviewedRank.get(login)!, combined_rank: combinedRank.get(login)!, points_rank: pointsRank.get(login)! }));
@@ -361,7 +370,7 @@ mkdirSync(OUT, { recursive: true });
 writeFileSync(join(OUT, 'leaderboard.json'), JSON.stringify(people));
 writeFileSync(join(OUT, 'totals.json'), JSON.stringify(totals));
 const prs = pulls
-  .map((pull) => ({ id: `${pull.repository.nameWithOwner}#${pull.number}`, repo: pull.repository.nameWithOwner.split('/')[1] ?? pull.repository.nameWithOwner, number: pull.number, title: pull.title ?? '', author: pull.author?.login ?? '', is_bot: isBot(pull.author), complexity: ratingOf(pull)?.complexity ?? null, merged_at: pull.mergedAt, last_review_at: pull.reviews.nodes.reduce<string | null>((latest, review) => (review.submittedAt != null && !isBot(review.author) && (latest == null || review.submittedAt > latest) ? review.submittedAt : latest), null), url: pull.url }))
+  .map((pull) => ({ id: `${pull.repository.nameWithOwner}#${pull.number}`, repo: pull.repository.nameWithOwner.split('/')[1] ?? pull.repository.nameWithOwner, number: pull.number, title: pull.title ?? '', author: pull.author?.login ?? '', is_bot: isBot(pull.author), complexity: ratingOf(pull)?.complexity ?? null, merged_at: landedAt(pull), last_review_at: pull.reviews.nodes.reduce<string | null>((latest, review) => (review.submittedAt != null && !isBot(review.author) && (latest == null || review.submittedAt > latest) ? review.submittedAt : latest), null), url: pull.url }))
   .sort((left, right) => (right.complexity ?? 0) - (left.complexity ?? 0) || String(right.merged_at ?? '').localeCompare(String(left.merged_at ?? '')));
 writeFileSync(join(OUT, 'prs.json'), JSON.stringify(prs));
 console.log(`${isDelta ? 'delta' : 'full'} fetch: ${fetched.length} PRs in ${((performance.now() - started) / 1000).toFixed(1)}s; ${pulls.length} kept, ${roster.size} people; ${ratingSummary}; wrote ${OUT}`);
