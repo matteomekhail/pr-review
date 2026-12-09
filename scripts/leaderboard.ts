@@ -370,7 +370,7 @@ mkdirSync(OUT, { recursive: true });
 writeFileSync(join(OUT, 'leaderboard.json'), JSON.stringify(people));
 writeFileSync(join(OUT, 'totals.json'), JSON.stringify(totals));
 const prs = pulls
-  .map((pull) => ({ id: `${pull.repository.nameWithOwner}#${pull.number}`, repo: pull.repository.nameWithOwner.split('/')[1] ?? pull.repository.nameWithOwner, number: pull.number, title: pull.title ?? '', author: pull.author?.login ?? '', is_bot: isBot(pull.author), complexity: ratingOf(pull)?.complexity ?? null, merged_at: landedAt(pull), last_review_at: pull.reviews.nodes.reduce<string | null>((latest, review) => (review.submittedAt != null && !isBot(review.author) && (latest == null || review.submittedAt > latest) ? review.submittedAt : latest), null), url: pull.url }))
-  .sort((left, right) => (right.complexity ?? 0) - (left.complexity ?? 0) || String(right.merged_at ?? '').localeCompare(String(left.merged_at ?? '')));
+  .map((pull) => ({ id: `${pull.repository.nameWithOwner}#${pull.number}`, repo: pull.repository.nameWithOwner.split('/')[1] ?? pull.repository.nameWithOwner, number: pull.number, title: pull.title ?? '', author: pull.author?.login ?? '', is_bot: isBot(pull.author), complexity: ratingOf(pull)?.complexity ?? null, merged_at: pull.mergedAt, landed_at: landedAt(pull), last_review_at: pull.reviews.nodes.reduce<string | null>((latest, review) => (review.submittedAt != null && !isBot(review.author) && (latest == null || review.submittedAt > latest) ? review.submittedAt : latest), null), url: pull.url }))
+  .sort((left, right) => (right.complexity ?? 0) - (left.complexity ?? 0) || String(right.landed_at ?? '').localeCompare(String(left.landed_at ?? '')));
 writeFileSync(join(OUT, 'prs.json'), JSON.stringify(prs));
 console.log(`${isDelta ? 'delta' : 'full'} fetch: ${fetched.length} PRs in ${((performance.now() - started) / 1000).toFixed(1)}s; ${pulls.length} kept, ${roster.size} people; ${ratingSummary}; wrote ${OUT}`);
